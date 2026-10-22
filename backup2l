@@ -821,7 +821,12 @@ do_backup ()
     if [ "$ARCH_SUFFIX" != "" ]; then
         echo "Checking TOC of archive file (< real file, > archive entry)..."
         $CREATE_DRIVER -toc $NEW_BID $TMP.$ARCH_SUFFIX | eval "$FILTER_UNIFY_NAME" > $TMP.toc
-        eval "$FILTER_UNIFY_NAME" < $TMP.files | diff - $TMP.toc | tee -a $TMP.error | sed 's/^/  /'
+        eval "$FILTER_UNIFY_NAME" < $TMP.files | diff - $TMP.toc \
+            | tee -a $TMP.error $TMP.toc.diff | sed 's/^/  /'
+        # Check the TOC diff separately from driver diagnostics.
+        if grep -aq '^< ' $TMP.toc.diff; then
+            EXIT_STATUS=1
+        fi
     fi
 
     # Move files in place...
@@ -1379,6 +1384,7 @@ else
 fi
 
 # Go ahead...
+EXIT_STATUS=0
 case $1 in
     -h | --help)
         usage
@@ -1459,3 +1465,4 @@ esac
 # Unmount backup device if it was mounted
 cd /            # avoid "device is busy" during unmount
 umount_dev
+exit "$EXIT_STATUS"
