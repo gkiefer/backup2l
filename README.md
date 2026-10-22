@@ -10,7 +10,7 @@ by Gundolf Kiefer, 2001-2023
 
 The restore function allows to easily restore the state of the file system or arbitrary directories/files of previous points in time. The ownership and permission attributes of files and directories are correctly restored.
 
-An open driver architecture allows to use virtually any archiving program as a backend. Built-in drivers support .tar.gz, .tar.bz2, or .afioz files. Further user-defined drivers can be added as described in the supplied sample configuration file 'first-time.conf'.
+An open driver architecture allows to use virtually any archiving program as a backend. Built-in drivers support .tar.gz, .tar.bz2, .tar.zst, or .afioz files. Further user-defined drivers can be added as described in the supplied sample configuration file 'first-time.conf'.
 
 An integrated split-and-collect function allows to comfortably transfer all or selected archives to a set of CDs or other removable media.
 

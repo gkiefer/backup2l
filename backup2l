@@ -159,7 +159,7 @@ readable_bytes_sum ()
 # Archive drivers & helpers
 
 
-BUILTIN_DRIVER_LIST="DRIVER_TAR DRIVER_TAR_GZ DRIVER_TAR_BZ2 DRIVER_AFIOZ"
+BUILTIN_DRIVER_LIST="DRIVER_TAR DRIVER_TAR_GZ DRIVER_TAR_BZ2 DRIVER_TAR_ZST DRIVER_AFIOZ"
 
 
 DRIVER_TAR ()
@@ -229,6 +229,32 @@ DRIVER_TAR_BZ2 ()
             ;;
         -extract)       # Arguments: $2 = BID, $3 = archive file name, $4 = file list file
             tar jx --same-permission --same-owner -f $3 -T $4 2>&1
+            ;;
+    esac
+}
+
+
+DRIVER_TAR_ZST ()
+{
+    # Use zstd's default level and automatic thread selection.
+    # Set a different level by exporting ZSTD_CLEVEL in the configuration file.
+    case $1 in
+        -test)
+            require_tools tar zstd
+            echo "ok"
+            ;;
+        -suffix)
+            echo "tar.zst"
+            ;;
+        -create)        # Arguments: $2 = BID, $3 = archive file name, $4 = file list file
+            tar cf $3 --no-recursion -I 'zstd -T0' -T $4 2>&1 \
+                | grep -v 'tar: Removing leading .* from .*'
+            ;;
+        -toc)           # Arguments: $2 = BID, $3 = archive file name
+            tar tf $3 -I zstd | sed 's#^#/#'
+            ;;
+        -extract)       # Arguments: $2 = BID, $3 = archive file name, $4 = file list file
+            tar x --same-permission --same-owner -I zstd -f $3 -T $4 2>&1
             ;;
     esac
 }
