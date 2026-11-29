@@ -23,7 +23,7 @@ restore functionality of \fBbackup2l\fP, but can \- if necessary \- browse the f
 archives manually.
 
 An open driver architecture allows to use virtually any archiving program as a backend.
-Built\-in drivers support \fB.tar.gz\fP, \fB.tar.bz2\fP, or \fB.afioz\fP files. Further drivers can be
+Built\-in drivers support \fB.tar.gz\fP, \fB.tar.bz2\fP, \fB.tar.zst\fP, or \fB.afioz\fP files. Further drivers can be
 added by the user. When restoring data, an appropriate driver is selected automatically for each
 archive depending on the suffix of the archive file.
 
@@ -210,6 +210,9 @@ which may be even more user\-friendly.
 Selects an archive driver for creating backups. An archive driver is responsible for managing backup
 files. If unset, the default driver "DRIVER_TAR_GZ" is used. The \fB\-\-help\fP operation lists all
 available drivers. More drivers can be defined in the configuration file (see below).
+The \fBDRIVER_TAR_ZST\fP driver requires \fBzstd\fP and GNU tar 1.27 or later.
+It uses automatic compression thread selection and accepts the \fBZSTD_CLEVEL\fP
+environment variable for setting the compression level.
 .TP
 .BI "[ USER_DRIVER_LIST=""" "user\-defined drivers" """ ]"
 Declares additional, user\-defined archive drivers which are implemented in the configuration file.
