@@ -256,6 +256,19 @@ ln \-s `which backup2l` /etc/cron.daily/zz\-backup2l
 The "zz\-" prefix causes the backup job to be the last one executed, so that other jobs are not delayed
 if the backup takes somewhat longer. The status output is e\-mailed to root by the cron daemon.
 
+.SH EXIT STATUS
+.TP
+.B 0
+Normal completion.
+.TP
+.B 1
+The table-of-contents check found files missing from the newly created archive.
+This applies to \fB\-\-backup\fP and to automatic backups.
+Details are recorded in the backup's \fB.error.gz\fP file.
+.TP
+.B 3
+The operation was aborted, for example because of a configuration, lock, mount or missing tool error.
+
 .SH MANIPULATING FILES AND CONFIGURATIONS
 \fBbackup2l\fP has been designed to be robust with respect to errors and configuration changes.
 If the backup process is interrupted, e. g. because of a shutdown while it is running,
