@@ -319,68 +319,110 @@ get_archive ()                   # Argument: <path><volname><bid>
 
 
 MUST_BE_UNMOUNTED=0   # did we mount a device?
-VOL_IS_LOCKED=0       # did we already lock (aka "mount") the volume?
+VOL_IS_LOCKED=0       # did we acquire the volume lock?
+LOCK_ATTEMPTED=0      # may the lock file already contain our PID?
+MOUNT_SIGNAL_STATUS=0
+CLEANUP_FD=1
+VOLUME_PIN_PID=
+VOLUME_PIN_INPUT=
+
+
+lock_owner_is_running ()
+{
+    [[ "$1" =~ ^[1-9][0-9]*$ ]] &&
+        ps -p "$1" -o args= 2>/dev/null | grep -Fq -- "${0##*/}"
+}
+
+
+pin_backup_directory ()
+{
+    local READY
+
+    # A separate shell keeps its working directory on the mount. The
+    # coprocess pipe is not inherited by archive commands or backup hooks.
+    coproc BACKUP_PIN {
+        trap '' INT TERM
+        if cd -- "$BACKUP_DIR" > /dev/null; then
+            printf '%s\n' ready
+        else
+            printf '%s\n' unavailable
+        fi
+        IFS= read -r UNUSED || :
+    }
+    VOLUME_PIN_PID=${BACKUP_PIN_PID-}
+    VOLUME_PIN_INPUT=${BACKUP_PIN[1]-}
+    [[ -n "$VOLUME_PIN_PID" && -n "$VOLUME_PIN_INPUT" ]] &&
+        IFS= read -r READY <&"${BACKUP_PIN[0]}" && [[ "$READY" == ready ]]
+}
+
+
+release_backup_directory ()
+{
+    if [[ -n "$VOLUME_PIN_INPUT" ]]; then
+        exec {VOLUME_PIN_INPUT}>&-
+        wait "$VOLUME_PIN_PID" 2>/dev/null || :
+    fi
+}
 
 
 mount_dev ()
 {
     if [ $VOL_IS_LOCKED -eq 1 ]; then return 0; fi   # do not lock twice
 
-    if [ ! -d $BACKUP_DIR -a "$BACKUP_DEV" != "" ]; then
+    # Record the mount result and the directory pin before handling signals.
+    trap 'MOUNT_SIGNAL_STATUS=130' INT
+    trap 'MOUNT_SIGNAL_STATUS=143' TERM
+    if [[ ! -d "$BACKUP_DIR" && -n "$BACKUP_DEV" ]]; then
         echo "Mounting $BACKUP_DEV..."
         echo
-        mount $BACKUP_DEV
-        MUST_BE_UNMOUNTED=1
-    fi
-    if [ ! -d $BACKUP_DIR ]; then
-        echo "ERROR: $BACKUP_DIR not present (mount failed?)"
-        umount $BACKUP_DEV >& /dev/null
-        exit 3
-    fi
-    # Locking: Begin
-    if [ -e $BACKUP_DIR/$VOLNAME.lock ]; then
-        if [ `ps -ax | grep -af $BACKUP_DIR/$VOLNAME.lock | grep -a ${0##*/} | wc -l` -gt 0 ]; then
-            echo "ERROR: Backup volume is locked."
-            echo
-            echo "Another instance is currently running. If you are sure that this is not"
-            echo "the case, then remove the lock file '$BACKUP_DIR/$VOLNAME.lock' manually."
-            exit 3
+        if (trap '' INT TERM; mount "$BACKUP_DEV"); then
+            MUST_BE_UNMOUNTED=1
         fi
     fi
-    echo $$ > $BACKUP_DIR/$VOLNAME.lock 2>/dev/null
-    if [[ "`cat $BACKUP_DIR/$VOLNAME.lock 2>/dev/null`" != "$$" ]]; then
-      echo "ERROR: Failed to lock backup volume."
-      echo
-      echo "For some reason, the lock file '$BACKUP_DIR/$VOLNAME.lock' could not be created."
-      echo "Maybe I do not have write permissions for '$BACKUP_DIR'?"
-      exit 3
+
+    local PIN_READY=0
+    if [[ $MOUNT_SIGNAL_STATUS -eq 0 && -d "$BACKUP_DIR" ]] && pin_backup_directory; then
+        PIN_READY=1
     fi
-    # Locking: End
+    trap 'exit 130' INT
+    trap 'exit 143' TERM
+    if [ $MOUNT_SIGNAL_STATUS -ne 0 ]; then exit "$MOUNT_SIGNAL_STATUS"; fi
+    if [ $PIN_READY -eq 0 ]; then
+        echo "ERROR: $BACKUP_DIR not present or inaccessible (mount failed?)"
+        exit 3
+    fi
+
+    local LOCK_FILE="$BACKUP_DIR/$VOLNAME.lock"
+    if lock_owner_is_running "$(cat "$LOCK_FILE" 2>/dev/null)"; then
+        echo "ERROR: Backup volume is locked."
+        echo
+        echo "Another instance is currently running. If you are sure that this is not"
+        echo "the case, then remove the lock file '$LOCK_FILE' manually."
+        exit 3
+    fi
+
+    LOCK_ATTEMPTED=1
+    if ! echo $$ 2>/dev/null > "$LOCK_FILE" || [[ "$(cat "$LOCK_FILE" 2>/dev/null)" != "$$" ]]; then
+        echo "ERROR: Failed to lock backup volume."
+        echo
+        echo "The lock file '$LOCK_FILE' could not be written."
+        echo "Check the free space and write permissions for '$BACKUP_DIR'."
+        exit 3
+    fi
     VOL_IS_LOCKED=1
 }
 
 
-umount_dev ()
+unlock_backup_volume ()
 {
-    if [ $VOL_IS_LOCKED -eq 0 ]; then return 0; fi   # do not unlock twice
+    if [ $LOCK_ATTEMPTED -eq 0 ] && [ $MUST_BE_UNMOUNTED -eq 0 ]; then return 0; fi
 
-    if [[ "`cat $BACKUP_DIR/$VOLNAME.lock 2>/dev/null`" == "$$" ]]; then
-        # A lock exists and comes from this instance => everything is ok
-        # Note: This test of a (rare) locking failure is also not perfect
-        # and may itself fail, e.g. if the backup devices is on a network
-        # and the lock files are cached locally. However, a (very very rare)
-        # failure here is tolerable: The user would receive an (obscure)
-        # error message and can repeat the backup / his operation.
-        rm -f $BACKUP_DIR/$VOLNAME.lock
-        if [ $MUST_BE_UNMOUNTED -eq 1 ]; then
-            echo
-            echo "Unmounting $BACKUP_DEV..."
-            umount $BACKUP_DEV
-            MUST_BE_UNMOUNTED=0
-        fi
-        VOL_IS_LOCKED=0
-    else
-        # No lock file exists, or it comes from another process => we have a race problem
+    local LOCK_FILE="$BACKUP_DIR/$VOLNAME.lock"
+    local LOCK_PID
+    LOCK_PID=$(cat "$LOCK_FILE" 2>/dev/null) || LOCK_PID=""
+    if [[ "$LOCK_PID" == "$$" ]]; then
+        rm -f "$LOCK_FILE" || return 1
+    elif [ $VOL_IS_LOCKED -eq 1 ]; then
         echo
         echo "WARNING: Volume is or was locked by another instance of 'backup2l'."
         echo
@@ -390,10 +432,43 @@ umount_dev ()
         echo
         echo "The following steps should bring everything back into order:"
         echo "1. Stop all instances of 'backup2l'."
-        echo "2. Remove the lock file '$BACKUP_DIR/$VOLNAME.lock' manually."
+        echo "2. Remove the lock file '$LOCK_FILE' manually."
         echo "3. Re-run the backup."
         echo "4. Unmount the backup device (if desired)."
+        return 1
+    elif lock_owner_is_running "$LOCK_PID"; then
+        # Another instance is already using this mount.
+        return 1
     fi
+    return 0
+}
+
+
+umount_dev ()
+{
+    # The normal path also calls this function. Run cleanup only once.
+    trap '' INT TERM
+    trap - EXIT
+
+    local MAY_UNMOUNT=0
+    if unlock_backup_volume; then MAY_UNMOUNT=1; fi
+
+    # Drop only our own pin. A concurrent backup holds its own reference
+    # before it writes a lock file, so a normal unmount cannot detach it.
+    release_backup_directory
+    if [ $MAY_UNMOUNT -eq 1 ] && [ $MUST_BE_UNMOUNTED -eq 1 ]; then
+        echo
+        echo "Unmounting $BACKUP_DEV..."
+        umount "$BACKUP_DEV"
+        MUST_BE_UNMOUNTED=0
+    fi
+} >&"$CLEANUP_FD"
+
+
+cleanup_on_exit ()
+{
+    cd /            # avoid "device is busy" during unmount
+    umount_dev || :
 }
 
 
@@ -895,8 +970,6 @@ show_availability ()
             gunzip -c $VOLNAME.$BID.new.gz | grep -a "$X" | sed "s/^/$VOLNAME.$FBID + /"
         done
     done
-    cd /
-    umount_dev 1>&2
 }
 
 
@@ -994,8 +1067,6 @@ show_location ()
     fi
 
     rm -f $TMP.*
-    cd /
-    umount_dev 1>&2
 }
 
 
@@ -1378,6 +1449,10 @@ else
     BID="head"
 fi
 
+trap cleanup_on_exit EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+
 # Go ahead...
 case $1 in
     -h | --help)
@@ -1399,11 +1474,13 @@ case $1 in
         ;;
 
     -a | --get-available)
+        CLEANUP_FD=2
         banner 1>&2
         shift
         show_availability "$@"
         ;;
     -l | --locate)
+        CLEANUP_FD=2
         banner 1>&2
         shift
         show_location $BID "$@"

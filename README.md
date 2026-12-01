@@ -106,6 +106,8 @@ lilienthal:/scratch#
 
 ## Installation (from main source directory)
 
+backup2l requires Bash 4.1 or later.
+
 * Debian Linux: Type 'debuild' to get a binary deb archive.
 * Others: Run './install-sh' or 'sh install-sh' and follow the instructions.
 
