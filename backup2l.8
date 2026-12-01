@@ -149,6 +149,9 @@ future versions can automatically print a warning if the syntax has changed.
 .BI "SRCLIST=(" " source list " ")"
 This is a blank\-separated list of all top\-level directories to make backups of.
 Directory names with spaces have to be quoted, e. g.: SRCLIST=("/my dir" /another/dir).
+The backup catalog is line\-based. If the source scan encounters a path containing a newline
+in an entry for the included or skipped file list, backup and estimate operations report
+the path and exit with status 1. A backup aborts before rotating old archives.
 The last elements of the list may be options for \fBfind(1)\fP. For example \fB\-xdev\fP can
 be used to skip subdirs on other file systems such as /dev or /proc, or \fB\-L\fP
 will cause all symbolic links to be followed (use with care).
