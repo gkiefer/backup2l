@@ -656,9 +656,66 @@ compute_level_and_bids ()
 }
 
 
+sort_file_list ()
+{
+    # Work around the find 4.1.7 %04x formatting bug.
+    sed -e 's#   \([0-9]*\..* /.*\)# 00\1#' -e 's#  \([0-9]*\..* /\)# 0\1#' \
+        -e 's#\(\. *\)  \([0-9 ]* /\)#\100\2#' -e 's#\. \([0-9 ]* /\)#\.0\1#' \
+        | sort -k 6
+}
+
+
+collect_backup_inventory () (
+    # A failed find or sort must abort before old backups are removed.
+    set -o pipefail
+    if [[ "$TIME_ZONE" != "" ]]; then export TZ="$TIME_ZONE"; else unset TZ; fi
+
+    local VOLUME_PATTERN
+    VOLUME_PATTERN=$(printf '%s' "$VOLNAME" | sed 's/[][\\*?]/\\&/g') || return 1
+
+    # Ignore archive sets of this volume when the destination is inside a
+    # source tree. Retention can remove or rename them after this scan.
+    if ! find "${SRCLIST[@]}" \
+        \( -name "$VOLUME_PATTERN.[0-9]*.*" -exec "$BASH" -c '
+            parent=${1%/*}
+            if [[ "$parent" == "$1" ]]; then parent=.; fi
+            [[ "${parent:-/}" -ef . ]] || exit 1
+
+            name=${1##*/}
+            suffix=${name#"$2".}
+            bid=${suffix%%.*}
+            [[ "$bid" =~ ^[0-9]+$ && -f "$2.$bid.list.gz" ]]
+        ' bash {} "$VOLNAME" \; -prune \) \
+        -o \( \( "${SKIPCOND[@]}" \) \
+        \( -path $'*\n*' -fprint0 "$TMP.newline" \
+           -o -type d -fprintf "$TMP.skipped.dirs" "$FORMAT/\n" \
+           -o -fprintf "$TMP.skipped.files" "$FORMAT\n" \) \) \
+        -o \( -path $'*\n*' -fprint0 "$TMP.newline" \
+              -o -not -type d -printf "$FORMAT\n" -o -printf "$FORMAT/\n" \) \
+        | sort_file_list > "$TMP.list"
+    then
+        echo "ERROR: Could not collect the source inventory." >&2
+        return 1
+    fi
+
+    if [[ -s "$TMP.newline" ]]; then
+        local BAD_PATH
+        IFS= read -r -d '' BAD_PATH < "$TMP.newline"
+        printf 'ERROR: Source path contains a newline: %q\n' "$BAD_PATH" >&2
+        return 1
+    fi
+
+    if ! cat "$TMP.skipped.dirs" "$TMP.skipped.files" | sort_file_list > "$TMP.skipped"; then
+        echo "ERROR: Could not collect the skipped paths." >&2
+        return 1
+    fi
+)
+
+
 prepare_backup ()
 {
     # Input: Comment ("Preparing"/"Estimating"), selected level (optional)
+    # Uses $TMP.list and $TMP.skipped collected by collect_backup_inventory.
     # Output: $LEVEL, $BASE_BID, $NEW_BID
     #         $TMP.list $TMP.skipped $TMP.new $TMP.obsolete $TMP.files
 
@@ -670,29 +727,7 @@ prepare_backup ()
         echo "$1 full backup <$VOLNAME.$NEW_BID>..."
     fi
 
-    # Determine main list & which files are new or obsolete...
-    set -f  # pathname expansion off as it may destroy $SKIPCOND
-    OLDIFS="$IFS"
-    IFS=""
-    OLDTZ="$TZ"
-    if [[ "$TIME_ZONE" != "" ]]; then export TZ="$TIME_ZONE"; else unset TZ; fi;
-    find ${SRCLIST[*]} \( \( ${SKIPCOND[*]} \) \
-        \( -type d -fprintf $TMP.skipped.dirs "$FORMAT/\n" -o -fprintf $TMP.skipped.files "$FORMAT\n" \) \) \
-        -o \( -not -type d -printf "$FORMAT\n" -o -printf "$FORMAT/\n" \) \
-        | sed -e 's#   \([0-9]*\..* /.*\)# 00\1#' -e 's#  \([0-9]*\..* /\)# 0\1#' \
-              -e 's#\(\. *\)  \([0-9 ]* /\)#\100\2#' -e 's#\. \([0-9 ]* /\)#\.0\1#' \
-        | sort -k 6 \
-        > $TMP.list
-    if [[ "$OLDTZ" != "" ]]; then export TZ="$OLDTZ"; else unset TZ; fi;
-    IFS=$OLDIFS
-    cat $TMP.skipped.dirs $TMP.skipped.files \
-        | sed -e 's#   \([0-9]*\..* /.*\)# 00\1#' -e 's#  \([0-9]*\..* /\)# 0\1#' \
-              -e 's#\(\. *\)  \([0-9 ]* /\)#\100\2#' -e 's#\. \([0-9 ]* /\)#\.0\1#' \
-        | sort -k 6 \
-        > $TMP.skipped
-          # WORKAROUND: The reason for the two 2-line sed's above is a bug in find 4.1.7, where the format
-          #             directives %04x do not produce leading 0's.
-    set +f
+    # Determine which files are new or obsolete...
     if [ $LEVEL != 0 ]; then
         gunzip -c $VOLNAME.$BASE_BID.list.gz | sort -k 6 | diff - $TMP.list > $TMP.diff
           # WORKAROUND: 'sort -k 6' can be removed if sort uses the same options for every user,
@@ -729,7 +764,11 @@ show_backup_estimates ()
     mount_dev
     cd $BACKUP_DIR
     rm -fr $TMP.*
-    prepare_backup "Estimating" $1
+    if collect_backup_inventory; then
+        prepare_backup "Estimating" $1
+    else
+        EXIT_STATUS=1
+    fi
     rm -f $TMP.*
 }
 
@@ -738,13 +777,7 @@ remove_old_backups ()
 {
     # Input: Selected level (optional)
     # Output: $LEVEL, $BASE_BID, $NEW_BID
-
-    require_tools $COMMON_TOOLS
-
-    # Operate in destination directory
-    mount_dev
-    cd $BACKUP_DIR
-    rm -fr $TMP.*
+    # Called with the volume locked and the backup directory as current directory.
 
     # Remove old backups...
     echo "Removing old backups..."
@@ -787,6 +820,14 @@ remove_old_backups ()
 }
 
 
+run_post_backup ()
+{
+    echo
+    echo "Running post-backup procedure..."
+    POST_BACKUP
+}
+
+
 do_backup ()
 {
     require_tools $COMMON_TOOLS
@@ -804,6 +845,13 @@ do_backup ()
     # Operate in destination directory
     cd $BACKUP_DIR
     rm -fr $TMP.*
+
+    if ! collect_backup_inventory; then
+        rm -f $TMP.*
+        EXIT_STATUS=1
+        run_post_backup || :
+        return
+    fi
 
     # Remove old backups...
     echo
@@ -848,10 +896,7 @@ do_backup ()
     # print summary and finish...
     rm -f $TMP.*
 
-    # Run post-backup
-    echo
-    echo "Running post-backup procedure..."
-    POST_BACKUP
+    run_post_backup
 
     echo
     date
@@ -1379,6 +1424,7 @@ else
 fi
 
 # Go ahead...
+EXIT_STATUS=0
 case $1 in
     -h | --help)
         usage
@@ -1422,6 +1468,10 @@ case $1 in
     -o | --remove-old)
         banner
         shift
+        require_tools $COMMON_TOOLS
+        mount_dev
+        cd $BACKUP_DIR
+        rm -fr $TMP.*
         remove_old_backups "$@"
         ;;
 
@@ -1459,3 +1509,4 @@ esac
 # Unmount backup device if it was mounted
 cd /            # avoid "device is busy" during unmount
 umount_dev
+exit "$EXIT_STATUS"
