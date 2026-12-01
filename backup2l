@@ -670,8 +670,23 @@ collect_backup_inventory () (
     set -o pipefail
     if [[ "$TIME_ZONE" != "" ]]; then export TZ="$TIME_ZONE"; else unset TZ; fi
 
-    # Both included and skipped paths are stored in line-based lists.
-    if ! find "${SRCLIST[@]}" \( \( "${SKIPCOND[@]}" \) \
+    local VOLUME_PATTERN
+    VOLUME_PATTERN=$(printf '%s' "$VOLNAME" | sed 's/[][\\*?]/\\&/g') || return 1
+
+    # Ignore archive sets of this volume when the destination is inside a
+    # source tree. Retention can remove or rename them after this scan.
+    if ! find "${SRCLIST[@]}" \
+        \( -name "$VOLUME_PATTERN.[0-9]*.*" -exec "$BASH" -c '
+            parent=${1%/*}
+            if [[ "$parent" == "$1" ]]; then parent=.; fi
+            [[ "${parent:-/}" -ef . ]] || exit 1
+
+            name=${1##*/}
+            suffix=${name#"$2".}
+            bid=${suffix%%.*}
+            [[ "$bid" =~ ^[0-9]+$ && -f "$2.$bid.list.gz" ]]
+        ' bash {} "$VOLNAME" \; -prune \) \
+        -o \( \( "${SKIPCOND[@]}" \) \
         \( -path $'*\n*' -fprint0 "$TMP.newline" \
            -o -type d -fprintf "$TMP.skipped.dirs" "$FORMAT/\n" \
            -o -fprintf "$TMP.skipped.files" "$FORMAT\n" \) \) \
