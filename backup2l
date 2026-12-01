@@ -323,6 +323,8 @@ VOL_IS_LOCKED=0       # did we acquire the volume lock?
 LOCK_ATTEMPTED=0      # may the lock file already contain our PID?
 MOUNT_SIGNAL_STATUS=0
 CLEANUP_FD=1
+VOLUME_PIN_PID=
+VOLUME_PIN_INPUT=
 
 
 lock_owner_is_running ()
@@ -332,25 +334,61 @@ lock_owner_is_running ()
 }
 
 
+pin_backup_directory ()
+{
+    local READY
+
+    # A separate shell keeps its working directory on the mount. The
+    # coprocess pipe is not inherited by archive commands or backup hooks.
+    coproc BACKUP_PIN {
+        trap '' INT TERM
+        if cd -- "$BACKUP_DIR" > /dev/null; then
+            printf '%s\n' ready
+        else
+            printf '%s\n' unavailable
+        fi
+        IFS= read -r UNUSED || :
+    }
+    VOLUME_PIN_PID=${BACKUP_PIN_PID-}
+    VOLUME_PIN_INPUT=${BACKUP_PIN[1]-}
+    [[ -n "$VOLUME_PIN_PID" && -n "$VOLUME_PIN_INPUT" ]] &&
+        IFS= read -r READY <&"${BACKUP_PIN[0]}" && [[ "$READY" == ready ]]
+}
+
+
+release_backup_directory ()
+{
+    if [[ -n "$VOLUME_PIN_INPUT" ]]; then
+        exec {VOLUME_PIN_INPUT}>&-
+        wait "$VOLUME_PIN_PID" 2>/dev/null || :
+    fi
+}
+
+
 mount_dev ()
 {
     if [ $VOL_IS_LOCKED -eq 1 ]; then return 0; fi   # do not lock twice
 
+    # Record the mount result and the directory pin before handling signals.
+    trap 'MOUNT_SIGNAL_STATUS=130' INT
+    trap 'MOUNT_SIGNAL_STATUS=143' TERM
     if [[ ! -d "$BACKUP_DIR" && -n "$BACKUP_DEV" ]]; then
         echo "Mounting $BACKUP_DEV..."
         echo
-        # Record whether mount succeeded before acting on INT or TERM.
-        trap 'MOUNT_SIGNAL_STATUS=130' INT
-        trap 'MOUNT_SIGNAL_STATUS=143' TERM
         if (trap '' INT TERM; mount "$BACKUP_DEV"); then
             MUST_BE_UNMOUNTED=1
         fi
-        trap 'exit 130' INT
-        trap 'exit 143' TERM
-        if [ $MOUNT_SIGNAL_STATUS -ne 0 ]; then exit "$MOUNT_SIGNAL_STATUS"; fi
     fi
-    if [ ! -d "$BACKUP_DIR" ]; then
-        echo "ERROR: $BACKUP_DIR not present (mount failed?)"
+
+    local PIN_READY=0
+    if [[ $MOUNT_SIGNAL_STATUS -eq 0 && -d "$BACKUP_DIR" ]] && pin_backup_directory; then
+        PIN_READY=1
+    fi
+    trap 'exit 130' INT
+    trap 'exit 143' TERM
+    if [ $MOUNT_SIGNAL_STATUS -ne 0 ]; then exit "$MOUNT_SIGNAL_STATUS"; fi
+    if [ $PIN_READY -eq 0 ]; then
+        echo "ERROR: $BACKUP_DIR not present or inaccessible (mount failed?)"
         exit 3
     fi
 
@@ -375,18 +413,15 @@ mount_dev ()
 }
 
 
-umount_dev ()
+unlock_backup_volume ()
 {
-    # The normal path also calls this function. Run cleanup only once.
-    trap '' INT TERM
-    trap - EXIT
     if [ $LOCK_ATTEMPTED -eq 0 ] && [ $MUST_BE_UNMOUNTED -eq 0 ]; then return 0; fi
 
     local LOCK_FILE="$BACKUP_DIR/$VOLNAME.lock"
     local LOCK_PID
     LOCK_PID=$(cat "$LOCK_FILE" 2>/dev/null) || LOCK_PID=""
     if [[ "$LOCK_PID" == "$$" ]]; then
-        rm -f "$LOCK_FILE"
+        rm -f "$LOCK_FILE" || return 1
     elif [ $VOL_IS_LOCKED -eq 1 ]; then
         echo
         echo "WARNING: Volume is or was locked by another instance of 'backup2l'."
@@ -400,15 +435,28 @@ umount_dev ()
         echo "2. Remove the lock file '$LOCK_FILE' manually."
         echo "3. Re-run the backup."
         echo "4. Unmount the backup device (if desired)."
-        return 0
+        return 1
     elif lock_owner_is_running "$LOCK_PID"; then
         # Another instance is already using this mount.
-        return 0
+        return 1
     fi
+    return 0
+}
 
-    VOL_IS_LOCKED=0
-    LOCK_ATTEMPTED=0
-    if [ $MUST_BE_UNMOUNTED -eq 1 ]; then
+
+umount_dev ()
+{
+    # The normal path also calls this function. Run cleanup only once.
+    trap '' INT TERM
+    trap - EXIT
+
+    local MAY_UNMOUNT=0
+    if unlock_backup_volume; then MAY_UNMOUNT=1; fi
+
+    # Drop only our own pin. A concurrent backup holds its own reference
+    # before it writes a lock file, so a normal unmount cannot detach it.
+    release_backup_directory
+    if [ $MAY_UNMOUNT -eq 1 ] && [ $MUST_BE_UNMOUNTED -eq 1 ]; then
         echo
         echo "Unmounting $BACKUP_DEV..."
         umount "$BACKUP_DEV"
